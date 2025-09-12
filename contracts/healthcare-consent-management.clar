@@ -5,6 +5,9 @@
 (define-constant ERR_INVALID_CONSENT_TYPE (err u103))
 (define-constant ERR_ALREADY_EXISTS (err u104))
 (define-constant ERR_INVALID_DURATION (err u105))
+(define-constant ERR_NOT_EMERGENCY_PROVIDER (err u106))
+(define-constant ERR_INVALID_EMERGENCY_REASON (err u107))
+(define-constant ERR_EMERGENCY_EXPIRED (err u108))
 
 (define-constant CONSENT_TYPE_GENERAL u1)
 (define-constant CONSENT_TYPE_EMERGENCY u2)
@@ -46,7 +49,23 @@
   {is-authorized: bool, authorized-by: principal, authorized-at: uint}
 )
 
+(define-map emergency-providers
+  principal
+  {is-emergency-authorized: bool, authorized-by: principal, authorized-at: uint}
+)
+
+(define-map emergency-accesses
+  {patient: principal, provider: principal, timestamp: uint}
+  {
+    reason: (string-ascii 50),
+    expires-at: uint,
+    accessed-at: uint,
+    is-valid: bool
+  }
+)
+
 (define-data-var consent-counter uint u0)
+(define-data-var emergency-counter uint u0)
 
 (define-private (is-valid-consent-type (consent-type uint))
   (or 
@@ -126,6 +145,51 @@
   )
 )
 
+(define-public (authorize-emergency-provider (provider principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (map-set emergency-providers provider {
+      is-emergency-authorized: true,
+      authorized-by: tx-sender,
+      authorized-at: stacks-block-height
+    })
+    (ok true)
+  )
+)
+
+(define-public (revoke-emergency-provider-authorization (provider principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (map-delete emergency-providers provider)
+    (ok true)
+  )
+)
+
+(define-public (emergency-access (patient principal) (reason (string-ascii 50)))
+  (let (
+    (timestamp (+ (var-get emergency-counter) u1))
+    (expires-at (+ stacks-block-height u144))
+    (provider-data (map-get? emergency-providers tx-sender))
+  )
+    (asserts! (is-some provider-data) ERR_NOT_EMERGENCY_PROVIDER)
+    (asserts! (get is-emergency-authorized (unwrap-panic provider-data)) ERR_NOT_EMERGENCY_PROVIDER)
+    (asserts! (> (len reason) u0) ERR_INVALID_EMERGENCY_REASON)
+    
+    (var-set emergency-counter timestamp)
+    (map-set emergency-accesses 
+      {patient: patient, provider: tx-sender, timestamp: timestamp}
+      {
+        reason: reason,
+        expires-at: expires-at,
+        accessed-at: stacks-block-height,
+        is-valid: true
+      }
+    )
+    
+    (ok timestamp)
+  )
+)
+
 (define-public (grant-consent (patient principal) (provider principal) (consent-type uint) (duration-blocks uint))
   (let ((consent-key {patient: patient, provider: provider, consent-type: consent-type})
         (expires-at (+ stacks-block-height duration-blocks)))
@@ -191,6 +255,18 @@
   )
 )
 
+(define-read-only (check-emergency-access (patient principal) (provider principal) (timestamp uint))
+  (let ((access-key {patient: patient, provider: provider, timestamp: timestamp}))
+    (match (map-get? emergency-accesses access-key)
+      access-data (ok (and 
+        (get is-valid access-data)
+        (> (get expires-at access-data) stacks-block-height)
+      ))
+      (ok false)
+    )
+  )
+)
+
 (define-read-only (get-consent-details (patient principal) (provider principal) (consent-type uint))
   (let ((consent-key {patient: patient, provider: provider, consent-type: consent-type}))
     (map-get? consents consent-key)
@@ -214,6 +290,21 @@
   )
 )
 
+(define-read-only (is-emergency-provider-authorized (provider principal))
+  (let (
+    (provider-data (default-to {is-emergency-authorized: false, authorized-by: CONTRACT_OWNER, authorized-at: u0}
+                               (map-get? emergency-providers provider)))
+  )
+    (ok (get is-emergency-authorized provider-data))
+  )
+)
+
+(define-read-only (get-emergency-access-details (patient principal) (provider principal) (timestamp uint))
+  (let ((access-key {patient: patient, provider: provider, timestamp: timestamp}))
+    (map-get? emergency-accesses access-key)
+  )
+)
+
 (define-read-only (get-consent-history (patient principal) (provider principal) (consent-type uint) (timestamp uint))
   (map-get? consent-history {patient: patient, provider: provider, consent-type: consent-type, timestamp: timestamp})
 )
@@ -231,6 +322,7 @@
 (define-read-only (get-contract-info)
   (ok {
     owner: CONTRACT_OWNER,
-    total-consents: (var-get consent-counter)
+    total-consents: (var-get consent-counter),
+    total-emergency-accesses: (var-get emergency-counter)
   })
 )
