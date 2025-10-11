@@ -8,6 +8,9 @@
 (define-constant ERR_NOT_EMERGENCY_PROVIDER (err u106))
 (define-constant ERR_INVALID_EMERGENCY_REASON (err u107))
 (define-constant ERR_EMERGENCY_EXPIRED (err u108))
+(define-constant ERR_NOT_DELEGATE (err u109))
+(define-constant ERR_DELEGATE_EXISTS (err u110))
+(define-constant ERR_SELF_DELEGATION (err u111))
 
 (define-constant CONSENT_TYPE_GENERAL u1)
 (define-constant CONSENT_TYPE_EMERGENCY u2)
@@ -64,8 +67,28 @@
   }
 )
 
+(define-map delegates
+  {patient: principal, delegate: principal}
+  {
+    is-active: bool,
+    delegated-at: uint,
+    delegated-by: principal
+  }
+)
+
+(define-map delegate-actions
+  {patient: principal, delegate: principal, timestamp: uint}
+  {
+    action: (string-ascii 15),
+    provider: principal,
+    consent-type: uint,
+    performed-at: uint
+  }
+)
+
 (define-data-var consent-counter uint u0)
 (define-data-var emergency-counter uint u0)
+(define-data-var delegate-action-counter uint u0)
 
 (define-private (is-valid-consent-type (consent-type uint))
   (or 
@@ -121,6 +144,37 @@
     (map-set consent-history 
       {patient: patient, provider: provider, consent-type: consent-type, timestamp: timestamp}
       {action: action, granted-by: tx-sender, expires-at: expires-at}
+    )
+  )
+)
+
+(define-private (is-authorized-for-patient (patient principal) (caller principal))
+  (or 
+    (is-eq caller patient)
+    (is-delegate-active patient caller)
+  )
+)
+
+(define-private (is-delegate-active (patient principal) (delegate principal))
+  (let ((delegate-data (map-get? delegates {patient: patient, delegate: delegate})))
+    (match delegate-data
+      data (get is-active data)
+      false
+    )
+  )
+)
+
+(define-private (record-delegate-action (patient principal) (action (string-ascii 15)) (provider principal) (consent-type uint))
+  (let ((timestamp (+ (var-get delegate-action-counter) u1)))
+    (var-set delegate-action-counter timestamp)
+    (map-set delegate-actions
+      {patient: patient, delegate: tx-sender, timestamp: timestamp}
+      {
+        action: action,
+        provider: provider,
+        consent-type: consent-type,
+        performed-at: stacks-block-height
+      }
     )
   )
 )
@@ -187,6 +241,86 @@
     )
     
     (ok timestamp)
+  )
+)
+
+(define-public (designate-delegate (delegate principal))
+  (let ((delegate-key {patient: tx-sender, delegate: delegate}))
+    (asserts! (not (is-eq tx-sender delegate)) ERR_SELF_DELEGATION)
+    (asserts! (is-none (map-get? delegates delegate-key)) ERR_DELEGATE_EXISTS)
+    
+    (map-set delegates delegate-key {
+      is-active: true,
+      delegated-at: stacks-block-height,
+      delegated-by: tx-sender
+    })
+    
+    (ok true)
+  )
+)
+
+(define-public (revoke-delegate (delegate principal))
+  (let ((delegate-key {patient: tx-sender, delegate: delegate}))
+    (asserts! (is-some (map-get? delegates delegate-key)) ERR_NOT_FOUND)
+    
+    (map-delete delegates delegate-key)
+    (ok true)
+  )
+)
+
+(define-public (delegate-grant-consent (patient principal) (provider principal) (consent-type uint) (duration-blocks uint))
+  (let ((consent-key {patient: patient, provider: provider, consent-type: consent-type})
+        (expires-at (+ stacks-block-height duration-blocks)))
+    (asserts! (is-delegate-active patient tx-sender) ERR_NOT_DELEGATE)
+    (asserts! (is-valid-consent-type consent-type) ERR_INVALID_CONSENT_TYPE)
+    (asserts! (> duration-blocks u0) ERR_INVALID_DURATION)
+    (asserts! (is-none (map-get? consents consent-key)) ERR_ALREADY_EXISTS)
+    
+    (map-set consents consent-key {
+      granted-at: stacks-block-height,
+      expires-at: expires-at,
+      is-active: true,
+      granted-by: tx-sender
+    })
+    
+    (update-patient-consent-count patient true)
+    (update-provider-consent-count provider true)
+    (record-consent-history patient provider consent-type "GRANTED" expires-at)
+    (record-delegate-action patient "GRANT" provider consent-type)
+    
+    (ok true)
+  )
+)
+
+(define-public (delegate-revoke-consent (patient principal) (provider principal) (consent-type uint))
+  (let ((consent-key {patient: patient, provider: provider, consent-type: consent-type}))
+    (asserts! (is-delegate-active patient tx-sender) ERR_NOT_DELEGATE)
+    (asserts! (is-some (map-get? consents consent-key)) ERR_NOT_FOUND)
+    
+    (map-delete consents consent-key)
+    (update-patient-consent-count patient false)
+    (update-provider-consent-count provider false)
+    (record-consent-history patient provider consent-type "REVOKED" u0)
+    (record-delegate-action patient "REVOKE" provider consent-type)
+    
+    (ok true)
+  )
+)
+
+(define-public (delegate-extend-consent (patient principal) (provider principal) (consent-type uint) (additional-blocks uint))
+  (let ((consent-key {patient: patient, provider: provider, consent-type: consent-type}))
+    (asserts! (is-delegate-active patient tx-sender) ERR_NOT_DELEGATE)
+    (asserts! (> additional-blocks u0) ERR_INVALID_DURATION)
+    
+    (match (map-get? consents consent-key)
+      consent-data (let ((new-expires-at (+ (get expires-at consent-data) additional-blocks)))
+        (map-set consents consent-key (merge consent-data {expires-at: new-expires-at}))
+        (record-consent-history patient provider consent-type "EXTENDED" new-expires-at)
+        (record-delegate-action patient "EXTEND" provider consent-type)
+        (ok true)
+      )
+      ERR_NOT_FOUND
+    )
   )
 )
 
@@ -305,6 +439,22 @@
   )
 )
 
+(define-read-only (is-delegate (patient principal) (delegate principal))
+  (is-delegate-active patient delegate)
+)
+
+(define-read-only (get-delegate-details (patient principal) (delegate principal))
+  (let ((delegate-key {patient: patient, delegate: delegate}))
+    (map-get? delegates delegate-key)
+  )
+)
+
+(define-read-only (get-delegate-action (patient principal) (delegate principal) (timestamp uint))
+  (let ((action-key {patient: patient, delegate: delegate, timestamp: timestamp}))
+    (map-get? delegate-actions action-key)
+  )
+)
+
 (define-read-only (get-consent-history (patient principal) (provider principal) (consent-type uint) (timestamp uint))
   (map-get? consent-history {patient: patient, provider: provider, consent-type: consent-type, timestamp: timestamp})
 )
@@ -323,6 +473,7 @@
   (ok {
     owner: CONTRACT_OWNER,
     total-consents: (var-get consent-counter),
-    total-emergency-accesses: (var-get emergency-counter)
+    total-emergency-accesses: (var-get emergency-counter),
+    total-delegate-actions: (var-get delegate-action-counter)
   })
 )
