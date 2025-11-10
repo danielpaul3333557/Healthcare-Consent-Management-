@@ -11,6 +11,14 @@
 (define-constant ERR_NOT_DELEGATE (err u109))
 (define-constant ERR_DELEGATE_EXISTS (err u110))
 (define-constant ERR_SELF_DELEGATION (err u111))
+(define-constant ERR_REQUEST_EXISTS (err u112))
+(define-constant ERR_REQUEST_NOT_FOUND (err u113))
+(define-constant ERR_REQUEST_NOT_PENDING (err u114))
+(define-constant ERR_PROVIDER_NOT_AUTHORIZED (err u115))
+
+(define-constant REQUEST_STATUS_PENDING "PENDING")
+(define-constant REQUEST_STATUS_APPROVED "APPROVED")
+(define-constant REQUEST_STATUS_REJECTED "REJECTED")
 
 (define-constant CONSENT_TYPE_GENERAL u1)
 (define-constant CONSENT_TYPE_EMERGENCY u2)
@@ -86,9 +94,20 @@
   }
 )
 
+(define-map consent-requests
+  {patient: principal, provider: principal, consent-type: uint}
+  {
+    status: (string-ascii 10),
+    requested-at: uint,
+    expires-at: uint,
+    requested-by: principal
+  }
+)
+
 (define-data-var consent-counter uint u0)
 (define-data-var emergency-counter uint u0)
 (define-data-var delegate-action-counter uint u0)
+(define-data-var request-counter uint u0)
 
 (define-private (is-valid-consent-type (consent-type uint))
   (or 
@@ -265,6 +284,68 @@
     
     (map-delete delegates delegate-key)
     (ok true)
+  )
+)
+
+(define-public (request-consent (patient principal) (consent-type uint) (duration-blocks uint))
+  (let (
+    (provider tx-sender)
+    (consent-key {patient: patient, provider: provider, consent-type: consent-type})
+    (expires-at (+ stacks-block-height duration-blocks))
+    (provider-data (map-get? authorized-providers provider))
+  )
+    (asserts! (is-some provider-data) ERR_PROVIDER_NOT_AUTHORIZED)
+    (asserts! (get is-authorized (unwrap-panic provider-data)) ERR_PROVIDER_NOT_AUTHORIZED)
+    (asserts! (is-valid-consent-type consent-type) ERR_INVALID_CONSENT_TYPE)
+    (asserts! (> duration-blocks u0) ERR_INVALID_DURATION)
+    (asserts! (is-none (map-get? consent-requests consent-key)) ERR_REQUEST_EXISTS)
+    
+    (map-set consent-requests consent-key {
+      status: REQUEST_STATUS_PENDING,
+      requested-at: stacks-block-height,
+      expires-at: expires-at,
+      requested-by: provider
+    })
+    (var-set request-counter (+ (var-get request-counter) u1))
+    (ok true)
+  )
+)
+
+(define-public (approve-consent-request (patient principal) (provider principal) (consent-type uint) (duration-blocks uint))
+  (let ((consent-key {patient: patient, provider: provider, consent-type: consent-type}))
+    (asserts! (is-eq tx-sender patient) ERR_UNAUTHORIZED)
+    (match (map-get? consent-requests consent-key)
+      req-data (begin
+        (asserts! (is-eq (get status req-data) REQUEST_STATUS_PENDING) ERR_REQUEST_NOT_PENDING)
+        (asserts! (> (get expires-at req-data) stacks-block-height) ERR_EXPIRED)
+        (begin
+          (try! (grant-consent patient provider consent-type duration-blocks))
+          (map-set consent-requests consent-key (merge req-data {status: REQUEST_STATUS_APPROVED}))
+          (ok true)
+        )
+      )
+      ERR_REQUEST_NOT_FOUND
+    )
+  )
+)
+
+(define-public (reject-consent-request (patient principal) (provider principal) (consent-type uint))
+  (let ((consent-key {patient: patient, provider: provider, consent-type: consent-type}))
+    (asserts! (is-eq tx-sender patient) ERR_UNAUTHORIZED)
+    (match (map-get? consent-requests consent-key)
+      req-data (begin
+        (asserts! (is-eq (get status req-data) REQUEST_STATUS_PENDING) ERR_REQUEST_NOT_PENDING)
+        (map-set consent-requests consent-key (merge req-data {status: REQUEST_STATUS_REJECTED}))
+        (ok true)
+      )
+      ERR_REQUEST_NOT_FOUND
+    )
+  )
+)
+
+(define-read-only (get-consent-request-details (patient principal) (provider principal) (consent-type uint))
+  (let ((consent-key {patient: patient, provider: provider, consent-type: consent-type}))
+    (map-get? consent-requests consent-key)
   )
 )
 
@@ -474,6 +555,7 @@
     owner: CONTRACT_OWNER,
     total-consents: (var-get consent-counter),
     total-emergency-accesses: (var-get emergency-counter),
-    total-delegate-actions: (var-get delegate-action-counter)
+    total-delegate-actions: (var-get delegate-action-counter),
+    total-consent-requests: (var-get request-counter)
   })
 )
