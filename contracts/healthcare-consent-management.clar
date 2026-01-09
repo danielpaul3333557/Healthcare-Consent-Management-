@@ -104,6 +104,15 @@
   }
 )
 
+(define-map consent-proofs
+  {patient: principal, provider: principal, consent-type: uint}
+  {
+    doc-hash: (buff 32),
+    added-at: uint,
+    added-by: principal
+  }
+)
+
 (define-data-var consent-counter uint u0)
 (define-data-var emergency-counter uint u0)
 (define-data-var delegate-action-counter uint u0)
@@ -558,4 +567,51 @@
     total-delegate-actions: (var-get delegate-action-counter),
     total-consent-requests: (var-get request-counter)
   })
+)
+
+(define-public (set-consent-proof (patient principal) (provider principal) (consent-type uint) (doc-hash (buff 32)))
+  (let (
+    (key {patient: patient, provider: provider, consent-type: consent-type})
+    (consent (map-get? consents key))
+  )
+    (asserts! (is-authorized-for-patient patient tx-sender) ERR_UNAUTHORIZED)
+    (asserts! (is-some consent) ERR_NOT_FOUND)
+    (asserts! (get is-active (unwrap-panic consent)) ERR_NOT_FOUND)
+    (asserts! (> (get expires-at (unwrap-panic consent)) stacks-block-height) ERR_EXPIRED)
+    (asserts! (is-none (map-get? consent-proofs key)) ERR_ALREADY_EXISTS)
+    (map-set consent-proofs key {
+      doc-hash: doc-hash,
+      added-at: stacks-block-height,
+      added-by: tx-sender
+    })
+    (ok true)
+  )
+)
+
+(define-public (update-consent-proof (patient principal) (provider principal) (consent-type uint) (doc-hash (buff 32)))
+  (let ((key {patient: patient, provider: provider, consent-type: consent-type}))
+    (asserts! (is-authorized-for-patient patient tx-sender) ERR_UNAUTHORIZED)
+    (asserts! (is-some (map-get? consent-proofs key)) ERR_NOT_FOUND)
+    (map-set consent-proofs key {
+      doc-hash: doc-hash,
+      added-at: stacks-block-height,
+      added-by: tx-sender
+    })
+    (ok true)
+  )
+)
+
+(define-read-only (get-consent-proof (patient principal) (provider principal) (consent-type uint))
+  (let ((key {patient: patient, provider: provider, consent-type: consent-type}))
+    (map-get? consent-proofs key)
+  )
+)
+
+(define-read-only (verify-consent-proof (patient principal) (provider principal) (consent-type uint) (doc-hash (buff 32)))
+  (let ((key {patient: patient, provider: provider, consent-type: consent-type}))
+    (match (map-get? consent-proofs key)
+      proof (ok (is-eq (get doc-hash proof) doc-hash))
+      (ok false)
+    )
+  )
 )
