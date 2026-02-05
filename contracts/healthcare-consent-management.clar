@@ -15,6 +15,8 @@
 (define-constant ERR_REQUEST_NOT_FOUND (err u113))
 (define-constant ERR_REQUEST_NOT_PENDING (err u114))
 (define-constant ERR_PROVIDER_NOT_AUTHORIZED (err u115))
+(define-constant ERR_CONSENT_ALREADY_PAUSED (err u116))
+(define-constant ERR_CONSENT_NOT_PAUSED (err u117))
 
 (define-constant REQUEST_STATUS_PENDING "PENDING")
 (define-constant REQUEST_STATUS_APPROVED "APPROVED")
@@ -612,6 +614,74 @@
     (match (map-get? consent-proofs key)
       proof (ok (is-eq (get doc-hash proof) doc-hash))
       (ok false)
+    )
+  )
+)
+
+(define-public (pause-consent (patient principal) (provider principal) (consent-type uint))
+  (let ((consent-key {patient: patient, provider: provider, consent-type: consent-type}))
+    (asserts! (is-eq tx-sender patient) ERR_UNAUTHORIZED)
+    (match (map-get? consents consent-key)
+      consent-data 
+      (begin
+        (asserts! (get is-active consent-data) ERR_CONSENT_ALREADY_PAUSED)
+        (map-set consents consent-key (merge consent-data {is-active: false}))
+        (record-consent-history patient provider consent-type "PAUSED" (get expires-at consent-data))
+        (ok true)
+      )
+      ERR_NOT_FOUND
+    )
+  )
+)
+
+(define-public (resume-consent (patient principal) (provider principal) (consent-type uint))
+  (let ((consent-key {patient: patient, provider: provider, consent-type: consent-type}))
+    (asserts! (is-eq tx-sender patient) ERR_UNAUTHORIZED)
+    (match (map-get? consents consent-key)
+      consent-data 
+      (begin
+        (asserts! (not (get is-active consent-data)) ERR_CONSENT_NOT_PAUSED)
+        (asserts! (> (get expires-at consent-data) stacks-block-height) ERR_EXPIRED)
+        (map-set consents consent-key (merge consent-data {is-active: true}))
+        (record-consent-history patient provider consent-type "RESUMED" (get expires-at consent-data))
+        (ok true)
+      )
+      ERR_NOT_FOUND
+    )
+  )
+)
+
+(define-public (delegate-pause-consent (patient principal) (provider principal) (consent-type uint))
+  (let ((consent-key {patient: patient, provider: provider, consent-type: consent-type}))
+    (asserts! (is-delegate-active patient tx-sender) ERR_NOT_DELEGATE)
+    (match (map-get? consents consent-key)
+      consent-data 
+      (begin
+        (asserts! (get is-active consent-data) ERR_CONSENT_ALREADY_PAUSED)
+        (map-set consents consent-key (merge consent-data {is-active: false}))
+        (record-consent-history patient provider consent-type "PAUSED" (get expires-at consent-data))
+        (record-delegate-action patient "PAUSE" provider consent-type)
+        (ok true)
+      )
+      ERR_NOT_FOUND
+    )
+  )
+)
+
+(define-public (delegate-resume-consent (patient principal) (provider principal) (consent-type uint))
+  (let ((consent-key {patient: patient, provider: provider, consent-type: consent-type}))
+    (asserts! (is-delegate-active patient tx-sender) ERR_NOT_DELEGATE)
+    (match (map-get? consents consent-key)
+      consent-data 
+      (begin
+        (asserts! (not (get is-active consent-data)) ERR_CONSENT_NOT_PAUSED)
+        (asserts! (> (get expires-at consent-data) stacks-block-height) ERR_EXPIRED)
+        (map-set consents consent-key (merge consent-data {is-active: true}))
+        (record-consent-history patient provider consent-type "RESUMED" (get expires-at consent-data))
+        (record-delegate-action patient "RESUME" provider consent-type)
+        (ok true)
+      )
+      ERR_NOT_FOUND
     )
   )
 )
